@@ -20,7 +20,7 @@ from pathlib import Path
 
 from mlx_lm import generate, load
 
-DEFAULT_MODEL = "mlx-community/Qwen3.5-0.8B-4bit-OptiQ"
+DEFAULT_MODEL = "mlx-community/Qwen3.5-0.8B-OptiQ-4bit"
 ADAPTER_PATH = "adapters"
 TEST_DATA = Path(__file__).parent.parent / "data" / "test.jsonl"
 RESULTS_DIR = Path(__file__).parent.parent / "results"
@@ -53,15 +53,17 @@ def load_test_data(path: Path, n: int) -> list[dict]:
     return examples
 
 
-def split_text_example(text: str) -> tuple[str, str]:
+def split_text_example(text: str, no_trailing_space: bool = False) -> tuple[str, str]:
     """Split a text-format example into (prompt, expected_sql)."""
     parts = text.rsplit("\nA: ", 1)
-    prompt = parts[0] + "\nA: "
+    prompt = parts[0] + ("\nA:" if no_trailing_space else "\nA: ")
     sql = parts[1] if len(parts) > 1 else ""
     return prompt, sql
 
 
-def evaluate_model(model, tokenizer, examples: list[dict], label: str) -> dict:
+def evaluate_model(
+    model, tokenizer, examples: list[dict], label: str, no_trailing_space: bool = False
+) -> dict:
     """Run generation on examples and compute metrics."""
     exact_count = 0
     sql_count = 0
@@ -75,7 +77,7 @@ def evaluate_model(model, tokenizer, examples: list[dict], label: str) -> dict:
     start = time.time()
 
     for i, ex in enumerate(examples):
-        prompt, ref_sql = split_text_example(ex["text"])
+        prompt, ref_sql = split_text_example(ex["text"], no_trailing_space=no_trailing_space)
 
         generated = generate(
             model,
@@ -141,10 +143,12 @@ def main():
     parser.add_argument("--adapter-path", type=str, default=ADAPTER_PATH, help=f"Path to adapter (default: {ADAPTER_PATH})")
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL, help=f"Base model path (default: {DEFAULT_MODEL})")
     parser.add_argument("--no-baseline", action="store_true", help="Skip baseline evaluation (faster)")
+    parser.add_argument("--test-data", type=Path, default=TEST_DATA, help=f"Path to test JSONL (default: {TEST_DATA})")
+    parser.add_argument("--no-trailing-space", action="store_true", help="End prompt with '\\nA:' instead of '\\nA: ' (avoids BPE space token mismatch)")
     args = parser.parse_args()
 
     model_path = args.model
-    examples = load_test_data(TEST_DATA, args.num_samples)
+    examples = load_test_data(args.test_data, args.num_samples)
     print(f"Loaded {len(examples)} test examples")
 
     results = {}
@@ -152,7 +156,9 @@ def main():
     if args.baseline:
         print(f"\nLoading base model: {model_path}")
         model, tokenizer = load(model_path)
-        results["baseline"] = evaluate_model(model, tokenizer, examples, "Base Model (no fine-tune)")
+        results["baseline"] = evaluate_model(
+            model, tokenizer, examples, "Base Model (no fine-tune)", no_trailing_space=args.no_trailing_space
+        )
     else:
         adapter = Path(args.adapter_path)
         if not adapter.exists():
@@ -162,13 +168,17 @@ def main():
 
         print(f"\nLoading fine-tuned model: {model_path} + {args.adapter_path}")
         model, tokenizer = load(model_path, adapter_path=args.adapter_path)
-        results["finetuned"] = evaluate_model(model, tokenizer, examples, f"Fine-tuned ({args.adapter_path})")
+        results["finetuned"] = evaluate_model(
+            model, tokenizer, examples, f"Fine-tuned ({args.adapter_path})", no_trailing_space=args.no_trailing_space
+        )
 
         if not args.no_baseline:
             del model
             print(f"\nLoading base model for comparison: {model_path}")
             model, tokenizer = load(model_path)
-            results["baseline"] = evaluate_model(model, tokenizer, examples, "Base Model (no fine-tune)")
+            results["baseline"] = evaluate_model(
+                model, tokenizer, examples, "Base Model (no fine-tune)", no_trailing_space=args.no_trailing_space
+            )
 
     # Summary
     print(f"\n{'='*60}")

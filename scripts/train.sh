@@ -6,7 +6,7 @@
 #   bash scripts/train.sh
 #
 # Try the 2B model (best results):
-#   MODEL=mlx-community/Qwen3.5-2B-4bit-OptiQ bash scripts/train.sh
+#   MODEL=mlx-community/Qwen3.5-2B-OptiQ-4bit bash scripts/train.sh
 #
 # Low-memory mode (16 GB Mac):
 #   BATCH_SIZE=1 NUM_LAYERS=4 bash scripts/train.sh
@@ -16,7 +16,7 @@
 
 set -euo pipefail
 
-"MODEL="${MODEL:-mlx-community/Qwen3.5-0.8B-OptiQ-4bit}"
+MODEL="${MODEL:-mlx-community/Qwen3.5-0.8B-OptiQ-4bit}"
 DATA_DIR="${DATA_DIR:-$(cd "$(dirname "$0")/.." && pwd)/data}"
 ADAPTER_DIR="${ADAPTER_DIR:-adapters}"
 ITERS="${ITERS:-600}"

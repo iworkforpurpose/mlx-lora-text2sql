@@ -7,6 +7,10 @@ __pycache__/
 # uv
 .uv/
 
+# Generated intermediate dataset splits (reproducible via scripts)
+data_masked/
+data_v2/
+
 # MLX models & adapters (large binary files)
 mlx_model/
 fused-model/

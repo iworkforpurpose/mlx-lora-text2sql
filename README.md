@@ -1,539 +1,116 @@
-<h1 align="center">🧠 Fine-Tune Qwen3.5 for Text-to-SQL — On Your Mac</h1>
+# MLX LoRA Text-to-SQL — Apple Silicon Engineering Lab Report
 
-<p align="center">
-  <strong>Your M-series Mac is a training rig. You just didn't know it yet.</strong>
-</p>
+> *Built as an ablation and engineering extension on top of [`sciences44/mlx-lora-finetune`](https://github.com/sciences44/mlx-lora-finetune) (used as the upstream `v0` starting baseline).*
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Apple_Silicon-M1_|_M2_|_M3_|_M4-black?logo=apple&logoColor=white" />
-  <img src="https://img.shields.io/badge/MLX-LoRA_&_QLoRA-blue?logo=apple" />
-  <img src="https://img.shields.io/badge/Models-4_compared-8A2BE2" />
-  <img src="https://img.shields.io/badge/RAM-4_GB_min-orange" />
-  <img src="https://img.shields.io/badge/pkg-uv-blueviolet?logo=astral" />
-</p>
+Local LoRA fine-tuning, controlled ablations, and SQLite execution benchmarking for **Text-to-SQL** on Apple Silicon using `mlx` / `mlx_lm==0.30.7` and `transformers==5.2.0` (`uv` managed).
 
-<p align="center">
-  <code>uv sync → train → eval</code> — that's it.
-</p>
+- **Hardware:** MacBook Pro, Apple M3 Pro (36 GB unified memory)
+- **Task:** Given a SQL schema (plus optional sample `INSERT` rows) and natural language question, generate an executable SQL query.
+- **Dataset:** [`gretelai/synthetic_text_to_sql`](https://huggingface.co/datasets/gretelai/synthetic_text_to_sql) (standard `data/` split and SQLite-verified zero-leakage `data_v2/` + frozen `data/test_hard.jsonl`).
 
----
+## Headline Results
 
-## 📑 Table of Contents
+| Stage | Model & Setup | Bench-Std Exec (All / Non-Vacuous) | Bench-Std SQLite Runs | Bench-Hard Exec (`n=200` Non-Vacuous) |
+|---|---|---:|---:|---:|
+| Untouched Base | `Qwen3.5-0.8B-OptiQ-4bit` (`\nA: `) | 0/130 (0.0%) / 0/111 (0.0%) | 0/130 (0.0%) | — |
+| Upstream `v0` | `0.8B`, `data/`, `\nA: ` | 77/130 (59.2%) / 62/111 (55.9%) | 110/130 (84.6%) | 63/200 (31.5%) |
+| **Final `v5` (`notrail`)** | **`Qwen3.5-2B-OptiQ-4bit`, `data_v2/`, `\nA:`** | **99/130 (76.2%) / 85/111 (76.6%)** | **128/130 (98.5%)** | **97/200 (48.5%)** |
 
-- [💡 The Problem](#-the-problem-everyone-has)
-- [🎯 What You'll Build](#-what-youll-build)
-- [🔬 The Experiment](#-the-experiment) — our 4-step journey from 0% to 50%
-- [🚀 Quickstart](#-quickstart) — up and running in 2 minutes
-- [🎮 Experiment Ideas](#-experiment-ideas) — where to play and what to tweak
-- [📊 Training Benchmarks](#-training-benchmarks)
-- [🧬 How LoRA Works](#-how-lora-works-30-second-version)
-- [📦 Dataset](#-dataset)
-- [⚖️ How We Compare](#%EF%B8%8F-how-we-compare) — vs GPT-4o, Prem-1B-SQL, Oxen.ai
-- [⚠️ Limitations](#%EF%B8%8F-limitations--honest-assessment)
-- [🛠️ Troubleshooting](#%EF%B8%8F-troubleshooting)
-- [📚 Resources](#-resources)
+*(Bench-Std = `data/test.jsonl` first 200 rows: `130` SQLite-executable gold `SELECT`/`WITH` queries, `111` non-vacuous. Bench-Hard = [`data/test_hard.jsonl`](data/test_hard.jsonl): `200` strictly SQLite-verified, non-vacuous complex queries.)*
 
 ---
 
-## 💡 The Problem Everyone Has
+## Key Engineering Findings
 
-You want to fine-tune an LLM. Your options:
+1. **Upstream reproducibility fixes**
+   - Fixed stale HuggingFace model IDs (`-4bit-OptiQ` → `-OptiQ-4bit`) and a stray leading quote on `MODEL=` in [`scripts/train.sh`](scripts/train.sh).
+   - `mlx_lm==0.30.7`'s `CompletionsDataset.process` crashes (`UndefinedError: dict object has no element 0`) because it passes `messages[0]` instead of `[messages[0]]` to `apply_chat_template`. [`scripts/train_masked.py`](scripts/train_masked.py) patches `CompletionsDataset.process` in memory for raw non-chat prompt masking without touching `.venv/`.
 
-| Option | Cost | Setup Time | Pain Level |
-|--------|------|------------|------------|
-| ☁️ Rent an A100 on AWS | $3.50/hr | 2 hours | SSH, CUDA drivers, OOM |
-| 📓 Google Colab Pro | $10/mo | 30 min | Timeouts, disk limits |
-| **🍎 Your Mac with MLX** | **$0** | **2 min** | **`uv sync`, done** |
+2. **Real SQLite execution evaluation vs. character exact match**
+   - [`scripts/eval_sqlite.py`](scripts/eval_sqlite.py) executes both gold and predicted SQL inside an in-memory SQLite database (`0.5s` timeout, MySQL DDL modifier sanitization, multiset comparison unless `ORDER BY` is present).
+   - On `v0`, legacy exact string match on the 130 gold-executable queries was `48/130 (36.9%)`, whereas SQLite execution match was `77/130 (59.2%)` — exposing **+22.3pp exact-match false negatives** (valid aliases, `JOIN` vs `INNER JOIN`, column ordering). Conversely, `eval_sqlite.py` also exposes syntax/schema failures among queries scored `"SQL"` by prefix check, as well as `19/130 (14.6%)` vacuous gold results (`[]` or `[(None,)]`) in `data/test.jsonl`.
 
-The secret: Apple Silicon's **unified memory** means your 16/36/64/96 GB of RAM _is_ your VRAM. No data transfers between CPU and GPU. No OOM surprises. The model lives in one place, and the GPU reads it directly.
+3. **BPE trailing-space tokenization bug (`"\nA: "` vs `"\nA:"`)**
+   - Qwen3.5's BPE tokenizer merges leading spaces into SQL keywords while keeping standalone space token `220` before bare digits:
+     - `'Q: test?\nA: SELECT COUNT(*)'` → `[..., (32, 'A'), (25, ':'), (18519, ' SELECT'), ...]`
+     - `'Q: test?\nA: 1'` → `[..., (32, 'A'), (25, ':'), (220, ' '), (16, '1')]`
+     - `'Q: test?\nA: '` → `[..., (32, 'A'), (25, ':'), (220, ' ')]`
+   - Ending inference prompts with `"\nA: "` forced token `220` (`' '`), steering the model toward bare numbers (`1`, `400`, `1200`). Adding `--no-trailing-space` (`"\nA:"`) to [`scripts/evaluate.py`](scripts/evaluate.py) dropped `pred_not_select` to **`0/200`** across all 7 models (`100.0%` SQL rate).
+   - Re-scoring all earlier ablations prevented false conclusions: `v3_r16` (`44.6% → 72.3%`) and `v4` (`40.8% → 72.3%`) only appeared to regress under `"\nA: "` because token `220` amplified their non-SQL leaks.
 
----
+4. **Zero-leakage SQLite-verified multi-complexity curation (`data_v2/` + `Bench-Hard`)**
+   - [`scripts/prepare_data_v2.py`](scripts/prepare_data_v2.py) curates `5,000` train / `500` valid rows across 6 complexities (`basic SQL` 1500/150, `single join` 1000/100, `aggregation` 1000/100, `subqueries` 600/60, `multiple_joins` 500/50, `window functions` 400/40) and a frozen 200-row non-vacuous [`data/test_hard.jsonl`](data/test_hard.jsonl), verifying `<=512` tokens (`max=444/466/413`, `0` training truncations) and zero normalized `(sql_context, sql_prompt)` or `sql` leakage across all splits.
+   - Under `--no-trailing-space`, `v2` (`0.8B`) gains **+12.5pp** over `v0` on Bench-Hard (`31.5% → 44.0%`) and **+4.5pp** non-vacuous on Bench-Std (`67.6% → 72.1%`). Scaling to `2B` (`v5`) lifts Bench-Hard to **48.5%** (`+17.0pp` over `v0`), though `window functions` remain an open bottleneck at `10.0%–16.7%`.
 
-## 🎯 What You'll Build
-
-A fine-tuned LLM that generates SQL queries from natural language — in **600 iterations**, on your Mac. We tested 4 models to find the sweet spot.
-
-```
-You: "What is the total population of cities in California?"
-  → SELECT SUM(population) FROM cities WHERE state = 'California'
-```
-
----
-
-## 🔬 The Experiment
-
-We asked one question: **what's the cheapest way to teach a small model a new skill?**
-
-The task: given a database schema and a natural language question, generate the correct SQL query. We kept everything identical across all runs — same dataset, same hyperparameters, same 600 iterations — and only changed the model.
-
-```mermaid
-graph LR
-    A["🤔 Base model<br/>knows SQL?"] -->|"0% SQL"| B["📝 Prompt eng<br/>fixes it?"]
-    B -->|"1.5% SQL"| C["🔧 LoRA<br/>fine-tuning"]
-    C -->|"86.5% SQL"| D["📏 Bigger<br/>= better?"]
-    D -->|"2B wins"| E["🏆 50% semantic<br/>accuracy"]
-
-    style A fill:#ff6b6b,color:#fff
-    style B fill:#ff9f43,color:#fff
-    style C fill:#1dd1a1,color:#fff
-    style D fill:#54a0ff,color:#fff
-    style E fill:#5f27cd,color:#fff
-```
-
-### Step 1️⃣ — Does the base model already know SQL?
-
-First sanity check — does Qwen3.5-0.8B (4-bit) already generate SQL without any fine-tuning?
-
-```
-Prompt:  CREATE TABLE employees (...); INSERT INTO employees VALUES (...);
-         Q: Who earns more than 100k in Engineering?
-         A:
-
-Base model output:  "Based on the provided schema, there is no specific
-                     column that indicates salary..." (wrong — salary IS in the schema)
-```
-
-On 200 test examples: **0% valid SQL**. The model either hallucinates text answers, outputs raw numbers (`42`, `300`), or generates infinite repetition.
-
-### Step 2️⃣ — Can prompt engineering fix it?
-
-Before investing in fine-tuning, we tried the obvious shortcut — just add "Only answer in SQL" to the prompt:
-
-| Approach | SQL Rate | Exact Match |
-|----------|----------|-------------|
-| ❌ Base model (no instruction) | 0% | 0% |
-| ⚠️ Base + "Only answer in SQL" | 1.5% | 0% |
-| ✅ **LoRA fine-tuning (600 iters)** | **86.5%** | **24.5%** |
-
-> **"Can't I just add 'answer in SQL' to the prompt?"** — We tested it. The model still computes answers in its head (`42`, `300`) instead of writing queries. Prompt engineering doesn't work at this model size. Fine-tuning teaches a deep behavioral pattern.
-
-### Step 3️⃣ — Fine-tune with LoRA
-
-600 iterations. 15 minutes. 0.48% of parameters trained:
-
-| Metric | Before | After | Delta |
-|--------|--------|-------|-------|
-| Generates valid SQL | 0% | **86.5%** | 🟢 +86.5pp |
-| Semantically correct | 0% | **47.0%** | 🟢 +47.0pp |
-| Exact match | 0% | **24.5%** | 🟢 +24.5pp |
-
-Manual review of all 200 test outputs shows **47% are semantically correct** — nearly double the 24.5% exact match, which penalizes valid rewrites like alias differences (`t.name` vs `name`), dialect variations (`DATE_SUB` vs `DATEADD`), and equivalent logic (`ORDER BY DESC LIMIT 1` vs subquery).
-
-### Step 4️⃣ — Does bigger = better?
-
-We ran the same experiment across 4 models — same data, same hyperparameters, same 600 iterations:
-
-| Model | Params | Baseline SQL | Fine-tuned SQL | Δ SQL | Semantic Accuracy | Peak RAM |
-|-------|--------|-------------|----------------|-------|-------------------|----------|
-| Qwen3.5-0.8B | 0.8B | 0% | 86.5% | +86.5pp | 47.0% | 3.9 GB |
-| 🏆 **Qwen3.5-2B** | 1.9B | 3.5% | **95.0%** | **+91.5pp** | **50.0%** | 5.9 GB |
-| Qwen3.5-4B* | 4.2B | 8.5% | 71.0% | +62.5pp | 40.0% | 11.1 GB |
-| Mistral-Nemo-12B | 12.2B | 26.5% | 57.0% | +30.5pp | 31.0% | 8.2 GB |
-
-**The 2B model wins.** And the reason is counterintuitive:
-
-### 🪞 The Format Compliance Paradox
-
-```mermaid
-graph TD
-    subgraph "LoRA says: output SQL"
-        direction LR
-        L["LoRA adapter<br/>🔧 Format push"]
-    end
-    subgraph "Instruct training says: answer the question"
-        direction LR
-        I["Base model<br/>🎓 Instruct training"]
-    end
-
-    L --- SMALL["🟢 0.8B: LoRA wins<br/>86.5% SQL"]
-    L --- MED["🏆 2B: Sweet spot<br/>95% SQL"]
-    I --- BIG["🔴 12B: Instruct wins<br/>57% SQL, 43% plain answers"]
-
-    style SMALL fill:#1dd1a1,color:#fff
-    style MED fill:#5f27cd,color:#fff
-    style BIG fill:#ff6b6b,color:#fff
-```
-
-Larger models are *too smart* to follow the format. The 12B Mistral can actually compute the answer in its head — so it outputs `42` instead of `SELECT COUNT(*) FROM ...`. It answered with plain numbers **43% of the time**.
-
-When models DO write SQL, quality is surprisingly similar (~54%) across all sizes. The difference is entirely about **format compliance**. The 2B is the Goldilocks zone.
-
-> 📄 Full analysis with error breakdowns: [`results/grand-comparison.md`](results/grand-comparison.md)
->
-> *\*4B required manual vision weight stripping — Qwen3.5 is natively multimodal, and the vision weights crash MLX LoRA training.*
+5. **4-bit LoRA fusing re-quantization trade-off**
+   - Running `mlx_lm fuse` with default `dequantize=False` dequantizes 4-bit base weights, adds `scale * (lora_b.T @ lora_a.T)`, and re-quantizes back to 4-bit (`nn.QuantizedLinear.from_linear`).
+   - The resulting `1.4G` standalone model (`models/qwen3.5-2b-text2sql-fused`) runs **25.5% faster** (`0.64s/ex` vs `0.86s/ex` with runtime adapter), at a cost of **-6.2pp all / -4.5pp non-vacuous** Bench-Std accuracy (`76.2%/76.6% → 70.0%/72.1%`; `123/200` byte-identical generated queries).
 
 ---
 
-## 🚀 Quickstart
+## Controlled Experiment Tables
 
-> **Requirements**: Apple Silicon Mac (M1+) with 16 GB+ RAM, Python 3.10+, [uv](https://docs.astral.sh/uv/). That's it.
+All training runs used `iters=600`, `batch_size=2`, `num_layers=16`, `max_seq_length=512`, `--grad-checkpoint`, `seed=0`, `lora_parameters.scale=20.0` (`dropout=0.0`). In `mlx_lm`, `scale` multiplies `(x @ A) @ B` directly without dividing by `rank`.
 
-### 1. Clone & install
+### 1. Bench-Std (`data/test.jsonl`: 130 Gold-Exec / 111 Non-Vacuous)
+
+| Run | Model | Data | Key Variable | Trainable Params | Peak RAM | Default `\nA: ` Exec (All / Non-Vac / Runs / `pns` / Lat) | Fixed `\nA:` (`--no-trailing-space`) Exec (All / Non-Vac / Runs / `pns` / Lat) |
+|---|---|---|---|---:|---:|---|---|
+| `Baseline` | 0.8B | — | Untouched base | — | — | 0/130 (0.0%) / 0/111 (0.0%) / 0.0% / 130 / 1.79s | — |
+| `v0` | 0.8B | `data/` | Unmasked `r=8`, `lr=1e-5` | 3.608M (0.479%) | 12.056 GB | 77/130 (59.2%) / 62/111 (55.9%) / 84.6% / 10 / 0.42s | 90/130 (69.2%) / 75/111 (67.6%) / 94.6% / 0 / 0.45s |
+| `v1` | 0.8B | `data_masked/` | `--mask-prompt` | 3.608M (0.479%) | 12.056 GB | 68/130 (52.3%) / 53/111 (47.7%) / 76.2% / 20 / 0.41s | 87/130 (66.9%) / 72/111 (64.9%) / 91.5% / 0 / 0.45s |
+| `v2` | 0.8B | `data_v2/` | Curated data (`r=8`, `1e-5`) | 3.608M (0.479%) | 10.628 GB | 69/130 (53.1%) / 55/111 (49.5%) / 70.8% / 27 / 0.53s | 94/130 (72.3%) / 80/111 (72.1%) / 93.8% / 0 / 0.43s |
+| `v3_r4` | 0.8B | `data_v2/` | Rank [`r=4`](configs/v3_r4.yaml) | 1.804M (0.240%) | 10.633 GB | 62/130 (47.7%) / 48/111 (43.2%) / 64.6% / 35 / 0.40s | 92/130 (70.8%) / 77/111 (69.4%) / 91.5% / 0 / 0.45s |
+| `v3_r16` | 0.8B | `data_v2/` | Rank [`r=16`](configs/v3_r16.yaml) | 7.215M (0.959%) | 10.718 GB | 58/130 (44.6%) / 45/111 (40.5%) / 64.6% / 36 / 0.43s | 94/130 (72.3%) / 81/111 (73.0%) / 91.5% / 0 / 0.49s |
+| `v4` | 0.8B | `data_v2/` | [`5e-5→5e-6` cosine](configs/v4_lr5e5_cosine.yaml) | 3.608M (0.479%) | 10.662 GB | 53/130 (40.8%) / 42/111 (37.8%) / 55.4% / 47 / 0.42s | 94/130 (72.3%) / 80/111 (72.1%) / 91.5% / 0 / 0.44s |
+| **`v5`** | **2B** | `data_v2/` | **Model scale `2B` (`r=8`, `1e-5`)** | **5.606M (0.298%)** | **11.666 GB** | **84/130 (64.6%) / 70/111 (63.1%) / 84.6% / 18 / 0.80s** | **99/130 (76.2%) / 85/111 (76.6%) / 98.5% / 0 / 0.86s** |
+| `v5-fused` | 2B | `data_v2/` | 4-bit quantized fused (`1.4G`) | — | — | — | 91/130 (70.0%) / 80/111 (72.1%) / 96.9% / 0 / **0.64s** |
+
+*(Column `pns` = `pred_not_select`, predictions failing to start with `SELECT`/`WITH` on the 130 gold-executable queries.)*
+
+### 2. Bench-Hard (`data/test_hard.jsonl`: 200 Non-Vacuous Complex Queries)
+
+| Complexity | `n` | `v0` (`\nA: ` / `\nA:`) | `v2` (`\nA: ` / `\nA:`) | **`v5` 2B (`\nA: ` / `\nA:`)** |
+|---|---:|---:|---:|---:|
+| `aggregation` | 60 | 25/60 (41.7%) / 26/60 (43.3%) | 35/60 (58.3%) / 34/60 (56.7%) | 38/60 (63.3%) / **39/60 (65.0%)** |
+| `subqueries` | 60 | 21/60 (35.0%) / 23/60 (38.3%) | 19/60 (31.7%) / 28/60 (46.7%) | 26/60 (43.3%) / **31/60 (51.7%)** |
+| `multiple_joins` | 50 | 13/50 (26.0%) / 11/50 (22.0%) | 20/50 (40.0%) / 21/50 (42.0%) | 23/50 (46.0%) / **24/50 (48.0%)** |
+| `window functions` | 30 | 4/30 (13.3%) / 3/30 (10.0%) | **5/30 (16.7%) / 5/30 (16.7%)** | 4/30 (13.3%) / 3/30 (10.0%) |
+| **TOTAL** | **200** | **63/200 (31.5%) / 63/200 (31.5%)** | **79/200 (39.5%) / 88/200 (44.0%)** | **91/200 (45.5%) / 97/200 (48.5%)** |
+
+---
+
+## Reproduce in 5 Commands
 
 ```bash
-git clone https://github.com/sciences44/mlx-lora-finetune.git
-cd mlx-lora-finetune
-
-# One command. No venv, no pip, no activate.
+# 1. Install locked environment (Apple Silicon Mac, Python >=3.10, uv)
 uv sync
-```
 
-<details>
-<summary>📦 Don't have uv? Install it first</summary>
+# 2. Build zero-leakage SQLite-verified data_v2/{train,valid}.jsonl and data/test_hard.jsonl
+uv run python scripts/prepare_data_v2.py
 
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-```
-</details>
+# 3. Fine-tune Qwen3.5-2B-OptiQ-4bit with MLX LoRA (v5 settings)
+uv run python -m mlx_lm lora \
+  --model mlx-community/Qwen3.5-2B-OptiQ-4bit \
+  --data data_v2 --train --iters 600 --batch-size 2 --num-layers 16 \
+  --learning-rate 1e-5 --max-seq-length 512 --grad-checkpoint --seed 0 \
+  --adapter-path adapters-v5-2b
 
-### 2. Prepare the dataset
+# 4. Evaluate with --no-trailing-space on Bench-Std and Bench-Hard
+uv run python scripts/evaluate.py --model mlx-community/Qwen3.5-2B-OptiQ-4bit \
+  --adapter-path adapters-v5-2b --test-data data/test.jsonl --no-baseline --no-trailing-space --num-samples 200
 
-```bash
-uv run python scripts/prepare_data.py
-```
-
-Downloads [gretelai/synthetic_text_to_sql](https://huggingface.co/datasets/gretelai/synthetic_text_to_sql) from HuggingFace (100K examples across 100 domains), filters to basic SQL and single-join complexity, and outputs 5,000 train / 500 valid / 1,000 test examples.
-
-<details>
-<summary>📄 Data format (text JSONL)</summary>
-
-```jsonl
-{"text": "CREATE TABLE cities (name VARCHAR, state VARCHAR, population INT);\nQ: Total population in California?\nA: SELECT SUM(population) FROM cities WHERE state = 'California';"}
-```
-</details>
-
-### 3. Fine-tune with LoRA
-
-```bash
-bash scripts/train.sh
-```
-
-All parameters are configurable via environment variables:
-
-```bash
-# Try the 2B model (best results in our comparison)
-MODEL=mlx-community/Qwen3.5-2B-4bit-OptiQ bash scripts/train.sh
-
-# Low-memory mode for 16 GB Macs
-BATCH_SIZE=1 NUM_LAYERS=4 bash scripts/train.sh
-
-# Quick experiment (100 iters, ~2 min)
-ITERS=100 bash scripts/train.sh
-```
-
-You'll see output like:
-
-```
-Trainable parameters: 0.479% (3.608M/752.392M)
-Iter 1:   Val loss 1.390
-Iter 100: Train loss 0.810, Tokens/sec 267.5, Peak mem 8.19 GB
-Iter 200: Val loss 0.709
-Iter 400: Val loss 0.690
-Iter 600: Val loss 0.617, Train loss 0.593
-```
-
-> 💡 **Memory guide**: 16 GB → `BATCH_SIZE=1 NUM_LAYERS=4`. 32 GB+ → `BATCH_SIZE=4`. 64 GB+ → `BATCH_SIZE=4 GRAD_CHECKPOINT=""` (disable grad checkpoint for speed).
-
-### 4. Evaluate
-
-```bash
-# Compare fine-tuned vs base model
-uv run python scripts/evaluate.py --num-samples 200
-
-# Base model only (no adapter needed)
-uv run python scripts/evaluate.py --baseline --num-samples 200
-
-# Evaluate a different model
-uv run python scripts/evaluate.py --model mlx-community/Qwen3.5-2B-4bit-OptiQ --adapter-path adapters-2b
-```
-
-### 5. Test your fine-tuned model 🎉
-
-```bash
-uv run python -m mlx_lm generate \
-  --model mlx-community/Qwen3.5-0.8B-4bit-OptiQ \
-  --adapter-path adapters \
-  --max-tokens 100 \
-  --prompt "CREATE TABLE employees (Name VARCHAR, Department VARCHAR, Salary INT, Start_Date DATE);
-Q: Who earns more than 100k in Engineering?
-A: "
-```
-
-Try it **without** the adapter to see the difference:
-
-```bash
-# Same prompt, no adapter — see what the base model does
-uv run python -m mlx_lm generate \
-  --model mlx-community/Qwen3.5-0.8B-4bit-OptiQ \
-  --max-tokens 100 \
-  --prompt "CREATE TABLE employees (Name VARCHAR, Department VARCHAR, Salary INT, Start_Date DATE);
-Q: Who earns more than 100k in Engineering?
-A: "
-```
-
-### 6. Fuse adapters into a standalone model (optional)
-
-```bash
-uv run python -m mlx_lm fuse \
-  --model mlx-community/Qwen3.5-0.8B-4bit-OptiQ \
-  --adapter-path adapters \
-  --save-path ./fused-model
+# 5. Score execution accuracy against in-memory SQLite (and optionally fuse standalone 4-bit model)
+uv run python scripts/eval_sqlite.py --test-data data/test.jsonl results/outputs_finetuned.jsonl
+# Optional standalone fuse:
+# uv run python -m mlx_lm fuse --model mlx-community/Qwen3.5-2B-OptiQ-4bit --adapter-path adapters-v5-2b --save-path models/qwen3.5-2b-text2sql-fused
 ```
 
 ---
 
-## 🎮 Experiment Ideas
-
-Done with the quickstart? Here's where it gets fun. Every experiment below takes under 15 minutes.
-
-### 🔄 Try a different model
-
-We tested 4 models — you can reproduce any of them:
-
-| Model | HuggingFace ID | RAM Needed | Our Result |
-|-------|---------------|------------|------------|
-| Qwen3.5-0.8B | `mlx-community/Qwen3.5-0.8B-4bit-OptiQ` | 4 GB | 47% semantic acc. |
-| 🏆 Qwen3.5-2B | `mlx-community/Qwen3.5-2B-4bit-OptiQ` | 6 GB | 50% semantic acc. |
-| Mistral-Nemo-12B | `mlx-community/Mistral-Nemo-Instruct-2407-4bit` | 8 GB | 31% semantic acc. |
-
-```bash
-# Train the 2B model (our best performer)
-MODEL=mlx-community/Qwen3.5-2B-4bit-OptiQ ADAPTER_DIR=adapters-2b bash scripts/train.sh
-
-# Evaluate it
-uv run python scripts/evaluate.py --model mlx-community/Qwen3.5-2B-4bit-OptiQ --adapter-path adapters-2b
-```
-
-### 📊 Change the dataset size
-
-Edit `scripts/prepare_data.py` — line 16-18:
-
-```python
-TRAIN_SIZE = 5000   # Try 10000 or 20000 (up to ~80K available)
-VALID_SIZE = 500
-TEST_SIZE = 1000
-```
-
-Then regenerate: `uv run python scripts/prepare_data.py`
-
-### ⚡ Quick hyperparameter experiments
-
-```bash
-# Higher learning rate (faster learning, risk of instability)
-LR=5e-5 ITERS=300 bash scripts/train.sh
-
-# More LoRA layers (more capacity, more memory)
-NUM_LAYERS=32 bash scripts/train.sh
-
-# Speed run: 100 iters, see how far you get
-ITERS=100 bash scripts/train.sh
-```
-
-### 🧪 Test the prompt engineering claim yourself
-
-```bash
-# Base model — outputs garbage
-uv run python -m mlx_lm generate --model mlx-community/Qwen3.5-0.8B-4bit-OptiQ --max-tokens 100 \
-  --prompt "CREATE TABLE sustainable_urbanism (id INT, city VARCHAR(50), project_type VARCHAR(50)); INSERT INTO sustainable_urbanism (id, city, project_type) VALUES (1, 'Oakland', 'Affordable Housing'), (2, 'Seattle', 'Green Spaces');
-Q: How many sustainable urbanism projects are in Oakland?
-A: "
-
-# Same prompt + "Only answer in SQL" — still outputs garbage
-uv run python -m mlx_lm generate --model mlx-community/Qwen3.5-0.8B-4bit-OptiQ --max-tokens 100 \
-  --prompt "CREATE TABLE sustainable_urbanism (id INT, city VARCHAR(50), project_type VARCHAR(50)); INSERT INTO sustainable_urbanism (id, city, project_type) VALUES (1, 'Oakland', 'Affordable Housing'), (2, 'Seattle', 'Green Spaces');
-Q: How many sustainable urbanism projects are in Oakland?
-A: Note: Only answer in SQL.
-"
-
-# Fine-tuned — outputs correct SQL
-uv run python -m mlx_lm generate --model mlx-community/Qwen3.5-0.8B-4bit-OptiQ --adapter-path adapters --max-tokens 100 \
-  --prompt "CREATE TABLE sustainable_urbanism (id INT, city VARCHAR(50), project_type VARCHAR(50)); INSERT INTO sustainable_urbanism (id, city, project_type) VALUES (1, 'Oakland', 'Affordable Housing'), (2, 'Seattle', 'Green Spaces');
-Q: How many sustainable urbanism projects are in Oakland?
-A: "
-```
-
-### 📝 Use your own data
-
-Create `data/train.jsonl`, `data/valid.jsonl`, `data/test.jsonl` with this format:
-
-```jsonl
-{"text": "CREATE TABLE orders (id INT, amount DECIMAL);\nQ: List all orders above $500\nA: SELECT * FROM orders WHERE amount > 500"}
-```
-
-Then train: `bash scripts/train.sh`. Works with any text-to-X task — code generation, translation, summarization.
-
----
-
-## 📊 Training Benchmarks
-
-Real numbers from an M1 64 GB:
-
-| Model | Size (4-bit) | Adapter | Trainable Params | Peak RAM | Tokens/sec | Time |
-|-------|-------------|---------|------------------|----------|------------|------|
-| Qwen3.5-0.8B | 570 MB | 14 MB | 3.6M (0.48%) | 3.9 GB | ~475 | ~15 min |
-| Qwen3.5-2B | 1.1 GB | 25 MB | 6.8M (0.36%) | 5.9 GB | ~180 | ~8 min |
-| Qwen3.5-4B | 2.4 GB | 42 MB | 13.6M (0.32%) | 11.1 GB | ~115 | ~12 min |
-| Mistral-Nemo-12B | 6.9 GB | 56 MB | 18.0M (0.15%) | 8.2 GB | ~210 | ~8 min |
-
-> 📉 **Loss converges by ~600 iters** — we tested 1,000 iters and saw no improvement in eval metrics. 600 is the sweet spot.
-
----
-
-## 🧬 How LoRA Works (30-second version)
-
-```
-Full fine-tuning:      Update ALL parameters  → huge memory
-LoRA:                  Freeze model, train tiny adapters → 0.48% of params
-QLoRA:                 Same, but model is 4-bit quantized → fits in 8 GB
-```
-
-```
-┌──────────────────────────────────┐
-│         Frozen LLM Weights       │  ← 4-bit quantized (QLoRA)
-│         (752M parameters)        │     Untouched during training
-├──────────────────────────────────┤
-│  ┌──────┐          ┌──────┐     │
-│  │LoRA A│ (rank r) │LoRA B│     │  ← Only these train
-│  │64×4  │    ×     │4×64  │     │     ~0.48% of parameters
-│  └──────┘          └──────┘     │
-├──────────────────────────────────┤
-│    Output = Frozen + (A × B)    │  ← Merged at inference
-└──────────────────────────────────┘
-```
-
-The genius: instead of updating millions of weight values, you decompose the update into two tiny matrices. Same result, fraction of the compute.
-
----
-
-## 📦 Dataset
-
-**[gretelai/synthetic_text_to_sql](https://huggingface.co/datasets/gretelai/synthetic_text_to_sql)** — 100K synthetic text-to-SQL examples across 100 domains (healthcare, finance, education, etc.) with multiple complexity levels.
-
-We filter to **basic SQL** and **single join** complexity — clean, learnable examples appropriate for a 0.8B parameter model:
-
-| Split | Size | Purpose |
-|-------|------|---------|
-| Train | 5,000 | LoRA fine-tuning |
-| Valid | 500 | Loss monitoring during training |
-| Test | 1,000 | Evaluation (200 used for benchmarks) |
-
----
-
-## ⚖️ How We Compare
-
-Text-to-SQL is a well-studied benchmark. Here's how our results stack up:
-
-| Project | Model | Params | Data | Hardware | Metric | Score |
-|---------|-------|--------|------|----------|--------|-------|
-| 🍎 **This repo (0.8B)** | Qwen3.5-0.8B | 0.8B | 5K | Mac, LoRA | Semantic acc. | **47%** |
-| 🍎 **This repo (2B)** | Qwen3.5-2B | 1.9B | 5K | Mac, LoRA | Semantic acc. | **50%** |
-| [Oxen.ai](https://ghost.oxen.ai/how-to-fine-tune-qwen3-to-gpt-4o-level-performance/) | Qwen3-0.6B | 0.6B | 5K | A10G, full FT | LLM-as-judge | 42% |
-| [Oxen.ai](https://ghost.oxen.ai/how-to-fine-tune-qwen3-to-gpt-4o-level-performance/) | Qwen3-1.7B | 1.7B | 5K | A10G, full FT | LLM-as-judge | 57% |
-| [Oxen.ai](https://ghost.oxen.ai/how-to-fine-tune-qwen3-to-gpt-4o-level-performance/) | GPT-4o | — | zero-shot | API | LLM-as-judge | 45% |
-| [Prem-1B-SQL](https://blog.premai.io/prem-1b-sql-fully-local-performant-slm-for-text-to-sql/) | DeepSeek-1.3B | 1.3B | 122M tok | 4× A100, full FT | Exec acc. (Spider) | 85% |
-| [Databricks](https://www.databricks.com/blog/improving-text2sql-performance-ease-databricks) | Llama3-8B | 8B | Spider | A100, full FT | Exec acc. (Spider) | 79.9% |
-
-**Key takeaways:**
-
-- ✅ **We're in the right ballpark.** Our 0.8B at 47% is close to Oxen.ai's 0.6B at 42% — both use ~5K examples with similar-sized Qwen models.
-- 🏆 **Our 2B at 50% beats GPT-4o zero-shot** (45%), which is a compelling result for a 15-minute local fine-tune.
-- 📏 **The gap to SOTA is real but explained.** Prem-1B-SQL hits 85% on Spider, but uses full fine-tuning (not LoRA), 24× more data, 4× A100 GPUs, and execution-guided decoding. That's a different budget and scope.
-- 📐 **Metrics aren't directly comparable.** We use semantic accuracy (manual review), others use execution accuracy (run SQL against a database) or LLM-as-judge. Execution accuracy is the gold standard.
-
-> The point of this repo isn't to beat SOTA. It's to show that **a Mac, 15 minutes, and 5K examples** gets you surprisingly far.
-
----
-
-## ⚠️ Limitations & Honest Assessment
-
-This is a learning project, not a production system. Here's what we didn't push:
-
-<details>
-<summary>🔍 What we tested</summary>
-
-- 1 dataset (synthetic text-to-SQL)
-- 1 set of hyperparameters (LR 1e-5, 600 iters, 16 LoRA layers, rank 8)
-- 1 prompt format (text completion, no chat template)
-- 4 models (Qwen3.5 0.8B/2B/4B, Mistral-Nemo 12B)
-- 200 test examples per model (from 1,000 available)
-</details>
-
-### 🔧 What could improve results
-
-| Lever | Current | Could try | Expected impact |
-|-------|---------|-----------|-----------------|
-| Training data | 5K examples | 20–50K (from 100K available) | 🟢 High |
-| Evaluation | String match + manual review | Execution accuracy (SQLite) | 🟢 High |
-| Prompt format | Text completion | Chat template (for 4B+ models) | 🟡 Medium |
-| LoRA layers | 16 (all models) | 32+ for larger models | 🟡 Medium |
-| LoRA rank | 8 | 16 or 32 | 🟡 Medium |
-| Hyperparameters | Single run (LR 1e-5) | Grid search | 🟡 Medium |
-| Training duration | 600 iters (all models) | LR schedule + more iters for 4B+ | 🟠 Low-Medium |
-| Fine-tuning method | LoRA (0.48% params) | Full fine-tune | 🟢 High (but needs GPU) |
-
-### ✅ What this project does demonstrate
-
-- **LoRA works on Apple Silicon** — from 0% to 86.5% SQL in 15 minutes
-- **Model size has a sweet spot** — 2B beats both smaller and larger models
-- **Prompt engineering isn't a substitute** — 1.5% vs 86.5% SQL rate
-- **Val loss is misleading** — lowest val loss (4B) ranked 3rd in accuracy
-- **Exact match underestimates quality** — 24.5% exact match vs 47.0% actual correctness
-
----
-
-## 🗂️ Project Structure
-
-```
-mlx-lora-finetune/
-├── 📄 README.md
-├── 📦 pyproject.toml           # uv managed dependencies
-├── 📁 data/
-│   ├── train.jsonl             # 5K training examples
-│   ├── valid.jsonl             # 500 validation examples
-│   └── test.jsonl              # 1K test examples
-├── 📁 scripts/
-│   ├── prepare_data.py         # Dataset download + formatting
-│   ├── evaluate.py             # Exact match evaluation
-│   └── train.sh                # Training wrapper script
-├── 📁 adapters/                # LoRA adapter weights (after training)
-└── 📁 results/
-    ├── eval_results.json       # Evaluation metrics
-    └── grand-comparison.md     # Full multi-model analysis
-```
-
----
-
-## 🛠️ Troubleshooting
-
-| Problem | Fix |
-|---------|-----|
-| `Insufficient Memory` (Metal OOM) | Reduce `--batch-size` to 1, add `--grad-checkpoint` |
-| Slow training | Close Chrome and other apps (they share unified memory) |
-| High val loss | More data, more iters, or try `--learning-rate 5e-6` |
-| Model outputs numbers instead of SQL | Check data format — each line must be `{"text": "..."}` |
-| `uv: command not found` | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
-| Chat template errors | Use text format (not completions) — Qwen3.5 has a thinking template |
-| 2B+ model swapping to disk | Reduce `--batch-size` to 1 — we hit 97% RAM on M1 64 GB with batch 2 |
-
----
-
-## 📚 Resources
-
-| Resource | Description |
-|----------|-------------|
-| [MLX Documentation](https://ml-explore.github.io/mlx/) | Apple's ML framework |
-| [MLX-LM](https://github.com/ml-explore/mlx-lm) | Production-ready LLM tools |
-| [MLX Community](https://huggingface.co/mlx-community) | Pre-converted models on HuggingFace |
-| [Qwen3.5 0.8B 4-bit](https://huggingface.co/mlx-community/Qwen3.5-0.8B-4bit-OptiQ) | The primary model used here |
-| [gretelai/synthetic_text_to_sql](https://huggingface.co/datasets/gretelai/synthetic_text_to_sql) | Training dataset |
-| [LoRA Paper](https://arxiv.org/abs/2106.09685) | The original research |
-| [QLoRA Paper](https://arxiv.org/abs/2305.14314) | Quantized adaptation |
-| [uv](https://docs.astral.sh/uv/) | Modern Python package management |
-
----
-
-<p align="center">
-  <b>Built on a Mac. No cloud. No CUDA. 🍎</b>
-  <br/><br/>
-  Made by <a href="https://github.com/sciences44"><b>Sciences44</b></a> · <a href="https://sciences44.substack.com/subscribe">Subscribe for more</a>
-</p>
+## Limitations & Next Steps
+
+- **Single-DB execution false positives:** Many synthetic schemas include only 1–3 sample `INSERT` rows, allowing under-constrained predictions (e.g., omitted `WHERE` clauses) to pass SQLite result equality. Multi-DB test-suite fuzzing (running queries over multiple generated database states) is the natural next step for stricter eval.
+- **`window functions` bottleneck:** Even `v5` (2B) reaches only `10.0%–16.7%` on `window functions` (vs `65.0%` on `aggregation`), often dropping `RANK() OVER (...)` in favor of `ORDER BY ... DESC`. Targeted upsampling of window-function examples or scaling to a 7B/8B base model should address this.
+- **Serving vs. fusing trade-off:** Re-quantized 4-bit fusing speeds up inference by 25.5% (`0.64s/ex`) in a `1.4G` directory at a `-4.5pp` non-vacuous accuracy cost; benchmarking `mlx_lm fuse --dequantize` (fp16 merged weights) vs. serving quantized base + `adapters-v5-2b` would resolve whether fp16 fusing recovers full adapter parity.
+- **Dataset dialect & label noise:** `37/200` gold queries in `data/test.jsonl` use non-SQLite functions/dialects (e.g., `DATE_SUB`, `ILIKE`), `27/200` are non-`SELECT` DDL/DML, and raw `data/train.jsonl` contains occasional synthetic label bugs (such as `MIN(id)` with hardcoded IDs where `COUNT(*)` was intended).
