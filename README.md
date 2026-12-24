@@ -13,9 +13,13 @@
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" />
 </p>
 
+[![CI](https://github.com/iworkforpurpose/mlx-lora-text2sql/actions/workflows/ci.yml/badge.svg)](https://github.com/iworkforpurpose/mlx-lora-text2sql/actions/workflows/ci.yml)
+[![HF Adapter](https://img.shields.io/badge/%F0%9F%A4%97_Adapter-qwen3.5--2b--text2sql--mlx--lora-FFD21E?style=flat-square)](https://huggingface.co/vighneshnamaig/qwen3.5-2b-text2sql-mlx-lora)
+[![HF Dataset](https://img.shields.io/badge/%F0%9F%A4%97_Dataset-text2sql--sqlite--hard--200-FF9D00?style=flat-square)](https://huggingface.co/datasets/vighneshnamaig/text2sql-sqlite-hard-200)
+
 > *Built as an ablation and engineering extension on top of [`sciences44/mlx-lora-finetune`](https://github.com/sciences44/mlx-lora-finetune) (used as the upstream `v0` starting baseline).*
 
-[Headline Results](#headline-results) • [Architecture](#architecture) • [Key Findings](#key-findings) • [Experiment Tables](#experiment-tables) • [Reproduce](#reproduce) • [Repo Map](#repo-map) • [Limitations](#limitations)
+[Headline Results](#headline-results) • [Production Serving](#production-serving-ast-guardrails--self-repair-benchmark) • [Architecture](#architecture) • [Key Findings](#key-findings) • [Experiment Tables](#experiment-tables) • [Reproduce](#reproduce) • [Repo Map](#repo-map) • [Limitations](#limitations)
 
 </div>
 
@@ -35,6 +39,56 @@ Local LoRA fine-tuning and evaluation for **Text-to-SQL** on Apple Silicon (`Mac
 > Across controlled single-variable ablations, fixing a single BPE trailing-space mismatch, curating SQLite-verified zero-leakage multi-complexity data, and scaling from `0.8B` to `2B` yielded **+20.7pp** non-vacuous Bench-Std execution accuracy (`55.9%` → `76.6%`), **+17.0pp** Bench-Hard execution accuracy (`31.5%` → `48.5%`), and **100% elimination of non-SQL format failures** (`0/200` `WRONG`, `98.5%` SQLite-valid queries).
 
 *(Bench-Std = first 200 rows of [`data/test.jsonl`](data/test.jsonl): `130` SQLite-executable gold `SELECT`/`WITH` queries, `111` non-vacuous. Bench-Hard = [`data/test_hard.jsonl`](data/test_hard.jsonl): `200` strictly SQLite-verified, non-vacuous complex queries.)*
+
+### Live Guarded Inference Demo (`MODEL_BACKEND=mlx`)
+
+![Live Guarded Text-to-SQL Demo](assets/demo.gif)
+
+---
+
+## Production Serving, AST Guardrails & Self-Repair Benchmark
+
+A cross-platform FastAPI service wraps the `v5` adapter behind a deterministic defense-in-depth pipeline with top-level MLX decoupling (runs with `MODEL_BACKEND=mlx` on Apple Silicon and `MODEL_BACKEND=mock` in Linux Docker/CI).
+
+### Defense-in-Depth Pipeline
+
+1. **BPE-Safe Prompt & Extraction ([`app/prompt.py`](app/prompt.py))** — Ends all generation and repair prompts strictly in `\nA:` (zero trailing space, avoiding Qwen3.5 space token `220`) while stripping Markdown fences without masking stacked multi-statement payloads.
+2. **Deterministic AST Guardrail ([`app/guardrail.py`](app/guardrail.py))** — Parses candidate SQL via `sqlglot` (`read="sqlite"`), enforcing a single read-only root (`Select`, `SetOperation`, or `Subquery`), rejecting all DDL/DML/admin AST nodes (`Insert`, `Update`, `Delete`, `Drop`, `Alter`, `Create`, `Command`, `Pragma`, `Attach`, `Detach`, `Transaction`, `Commit`, `Rollback`, `Into`, `Copy`, etc.), resolving physical tables vs. CTE aliases with `sqlglot.optimizer.scope.build_scope`, blocking SQLite system tables (`sqlite_*`, `pragma_*`) and dangerous functions (`load_extension`, `pragma_*`), enforcing schema table allowlists, and clamping/injecting `LIMIT 100`.
+3. **Ephemeral SQLite Sandbox ([`app/executor.py`](app/executor.py))** — Creates a fresh `:memory:` SQLite database per request, applies MySQL-sanitized DDL under timeout, locks the connection with `PRAGMA query_only = ON` prior to executing user SQL, enforces a `0.5s` `set_progress_handler` timeout, and clears the progress handler before `conn.close()`.
+4. **FastAPI Service & Telemetry ([`app/server.py`](app/server.py), [`app/model_backend.py`](app/model_backend.py))** — Exposes `POST /v1/query`, `GET /health`, and `GET /metrics` with structured JSON logs, thread-safe rolling p50/p95 latency tracking, and pluggable `MODEL_BACKEND=mlx|mock`.
+
+### 0-Retry vs. 1-Retry Self-Repair on `Bench-Hard` (`n=200`, `v5 2B`)
+
+Measured with [`scripts/eval_repair.py`](scripts/eval_repair.py) (`Qwen3.5-2B-OptiQ-4bit` + `adapters-v5-2b`, `max_rows=100`, `timeout_s=0.5`, `enforce_schema_tables=True`):
+
+| Metric | 0-Retry | 1-Retry | Delta |
+|---|---:|---:|---:|
+| SQLite Runs | 175/200 (87.5%) | 177/200 (88.5%) | +2 (+1.0pp) |
+| Exec Match | 97/200 (48.5%) | 97/200 (48.5%) | +0 (+0.0pp) |
+| Guardrail Blocks | 4 | 4 | +0 |
+| Latency p50 | 913 ms | 935 ms | +21 ms |
+| Latency p95 | 1,613 ms | 2,772 ms | +1,159 ms (+72%) |
+
+> [!NOTE]
+> Single-turn 2B LoRA triggered `21` SQLite retries and repaired execution on `2/21` queries (`0` Exec Match recoveries) while adding `+72%` (`+1,159 ms`) to p95 tail latency. Consequently, `QueryRequest.max_retries` defaults to **`0`** (`max_retries=1..2` remains opt-in).
+
+### Serving & Test Quickstart
+
+```bash
+# Local Apple Silicon serving (loads Qwen3.5-2B-OptiQ-4bit + adapters-v5-2b)
+uv sync
+MODEL_BACKEND=mlx uv run uvicorn app.server:app --host 127.0.0.1 --port 8000
+
+# Run the reproducible 3-step live demo against a running server
+uv run python scripts/demo_live.py
+
+# Cross-platform Docker serving (Linux mock mode)
+docker build -t mlx-lora-text2sql:ci .
+docker run --rm -p 8000:8000 -e MODEL_BACKEND=mock mlx-lora-text2sql:ci
+
+# Run full unit, API, and eval_sqlite regression test suite
+uv run pytest -v
+```
 
 ---
 
@@ -195,6 +249,11 @@ uv run python scripts/eval_sqlite.py --test-data data/test.jsonl results/outputs
 
 ## Repo Map
 
+- [`app/`](app/) — Guarded serving core ([`prompt.py`](app/prompt.py), [`guardrail.py`](app/guardrail.py), [`executor.py`](app/executor.py), [`repair.py`](app/repair.py), [`model_backend.py`](app/model_backend.py), [`server.py`](app/server.py))
+- [`tests/`](tests/) — Phase 1–3 tests ([`test_phase1.py`](tests/test_phase1.py), [`test_api.py`](tests/test_api.py), [`test_eval_sqlite.py`](tests/test_eval_sqlite.py))
+- [`Dockerfile`](Dockerfile) & [`.dockerignore`](.dockerignore) — `python:3.12-slim` + `uv` production container (`MODEL_BACKEND=mock`)
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Ubuntu `test` (`pytest`) + `docker` build/smoke CI jobs
+- [`assets/demo.gif`](assets/demo.gif) & [`demo.tape`](demo.tape) — Live terminal showcase recording
 - [`configs/`](configs/) — Single-variable YAML ablation overrides ([`v3_r4.yaml`](configs/v3_r4.yaml), [`v3_r16.yaml`](configs/v3_r16.yaml), [`v4_lr5e5_cosine.yaml`](configs/v4_lr5e5_cosine.yaml))
 - `data/`
   - [`train.jsonl`](data/train.jsonl) / [`valid.jsonl`](data/valid.jsonl) / [`test.jsonl`](data/test.jsonl) — Original upstream splits (`5,000` / `500` / `1,000` rows)
@@ -208,6 +267,9 @@ uv run python scripts/eval_sqlite.py --test-data data/test.jsonl results/outputs
   - [`train_masked.py`](scripts/train_masked.py) — In-memory `CompletionsDataset` patch for raw prompt masking
   - [`evaluate.py`](scripts/evaluate.py) — Generation runner (`--test-data`, `--no-trailing-space`)
   - [`eval_sqlite.py`](scripts/eval_sqlite.py) — In-memory SQLite execution evaluator
+  - [`eval_repair.py`](scripts/eval_repair.py) — 0-retry vs. 1-retry Bench-Hard self-repair benchmark
+  - [`publish_hf.py`](scripts/publish_hf.py) — Hugging Face Hub publisher for `v5` adapter & Bench-Hard dataset
+  - [`demo_live.py`](scripts/demo_live.py) — Live 3-step FastAPI demo script
 
 ---
 
