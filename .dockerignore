@@ -1,0 +1,22 @@
+.git
+.gitignore
+.venv
+.pytest_cache
+__pycache__
+*.py[cod]
+.DS_Store
+
+# Large model weights, adapters, datasets, configs, and logs
+adapters*/
+models/
+mlx_model/
+fused-model/
+data/
+data_v2/
+data_masked/
+results/
+configs/
+*.safetensors
+*.npz
+*.log
+.cache/

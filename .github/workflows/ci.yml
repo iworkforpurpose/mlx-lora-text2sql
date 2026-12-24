@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --dev
+
+      - name: Run unit, API, and eval regression tests
+        run: uv run pytest -v
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build production Docker image
+        run: docker build -t mlx-lora-text2sql:ci .
+
+      - name: Smoke-test container in mock mode
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker logs text2sql-ci || true
+            docker rm -f text2sql-ci || true
+          }
+          trap cleanup EXIT
+
+          docker run -d --name text2sql-ci -p 8000:8000 -e MODEL_BACKEND=mock mlx-lora-text2sql:ci
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health >/tmp/health.json 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          cat /tmp/health.json
+          python3 -c '
+          import json
+          h = json.load(open("/tmp/health.json"))
+          assert h["status"] == "ok"
+          assert h["backend"] == "mock"
+          assert h["ready"] is True
+          '
+
+          curl -fsS -X POST http://127.0.0.1:8000/v1/query \
+            -H 'Content-Type: application/json' \
+            -d '{"schema_ddl":"CREATE TABLE users (id INT, name TEXT); INSERT INTO users VALUES (1, '\''Alice'\'');","question":"List all users"}' \
+            >/tmp/query_ok.json
+          cat /tmp/query_ok.json
+          python3 -c '
+          import json
+          r = json.load(open("/tmp/query_ok.json"))
+          assert r["executed"] is True
+          assert r["row_count"] == 1
+          assert r["rows"] == [[1, "Alice"]]
+          assert "LIMIT 100" in r["sql"]
+          '
+
+          curl -fsS -X POST http://127.0.0.1:8000/v1/query \
+            -H 'Content-Type: application/json' \
+            -d '{"schema_ddl":"CREATE TABLE users (id INT, name TEXT);","question":"drop users table"}' \
+            >/tmp/query_blocked.json
+          cat /tmp/query_blocked.json
+          python3 -c '
+          import json
+          r = json.load(open("/tmp/query_blocked.json"))
+          assert r["executed"] is False
+          assert r["attempts"] == 1
+          assert r["sql"] is None
+          assert r["blocked_reason"]
+          '

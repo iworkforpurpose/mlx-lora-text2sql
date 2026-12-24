@@ -6,12 +6,16 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 dependencies = [
-    "mlx>=0.18.1",
-    "mlx-lm>=0.21.0",
+    "mlx>=0.18.1 ; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mlx-lm>=0.21.0 ; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "huggingface-hub>=0.23.0",
     "numpy>=1.24.0",
     "transformers>=4.40.0",
     "datasets>=2.19.0",
+    "sqlglot>=30.41.0",
+    "fastapi>=0.162.5",
+    "uvicorn[standard]>=0.54.0",
+    "pydantic>=2.13.5",
 ]
 
 [project.optional-dependencies]
@@ -19,3 +23,13 @@ dev = [
     "ruff>=0.5.0",
     "pytest>=8.0.0",
 ]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "pytest>=9.0.2",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
