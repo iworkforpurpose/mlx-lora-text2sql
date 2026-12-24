@@ -1,12 +1,27 @@
+<div align="center">
+
 # MLX LoRA Text-to-SQL — Apple Silicon Engineering Lab Report
+
+*Controlled LoRA fine-tuning, BPE prompt diagnostics, zero-leakage curation, and SQLite execution evaluation on Apple Silicon.*
+
+<p>
+  <img src="https://img.shields.io/badge/Apple_Silicon-M3_Pro_36GB-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Apple Silicon M3 Pro 36GB" />
+  <img src="https://img.shields.io/badge/MLX-mlx__lm_0.30.7-0A84FF?style=for-the-badge&logo=apple&logoColor=white" alt="MLX mlx_lm 0.30.7" />
+  <img src="https://img.shields.io/badge/Models-Qwen3.5_0.8B_%26_2B-FFD21E?style=for-the-badge&logo=huggingface&logoColor=black" alt="Models Qwen3.5 0.8B and 2B" />
+  <img src="https://img.shields.io/badge/Eval-SQLite_Execution-003B57?style=for-the-badge&logo=sqlite&logoColor=white" alt="SQLite Execution Evaluation" />
+  <img src="https://img.shields.io/badge/Peak_Train_RAM-11.7_GB-FF6B35?style=for-the-badge" alt="Peak Train RAM 11.7 GB" />
+  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" />
+</p>
 
 > *Built as an ablation and engineering extension on top of [`sciences44/mlx-lora-finetune`](https://github.com/sciences44/mlx-lora-finetune) (used as the upstream `v0` starting baseline).*
 
-Local LoRA fine-tuning, controlled ablations, and SQLite execution benchmarking for **Text-to-SQL** on Apple Silicon using `mlx` / `mlx_lm==0.30.7` and `transformers==5.2.0` (`uv` managed).
+[Headline Results](#headline-results) • [Architecture](#architecture) • [Key Findings](#key-findings) • [Experiment Tables](#experiment-tables) • [Reproduce](#reproduce) • [Repo Map](#repo-map) • [Limitations](#limitations)
 
-- **Hardware:** MacBook Pro, Apple M3 Pro (36 GB unified memory)
-- **Task:** Given a SQL schema (plus optional sample `INSERT` rows) and natural language question, generate an executable SQL query.
-- **Dataset:** [`gretelai/synthetic_text_to_sql`](https://huggingface.co/datasets/gretelai/synthetic_text_to_sql) (standard `data/` split and SQLite-verified zero-leakage `data_v2/` + frozen `data/test_hard.jsonl`).
+</div>
+
+---
+
+Local LoRA fine-tuning and evaluation for **Text-to-SQL** on Apple Silicon (`MacBook Pro, M3 Pro 36 GB unified memory`), using `mlx`, `mlx_lm==0.30.7`, and `transformers==5.2.0` (`uv` managed) on [`gretelai/synthetic_text_to_sql`](https://huggingface.co/datasets/gretelai/synthetic_text_to_sql).
 
 ## Headline Results
 
@@ -16,71 +31,141 @@ Local LoRA fine-tuning, controlled ablations, and SQLite execution benchmarking 
 | Upstream `v0` | `0.8B`, `data/`, `\nA: ` | 77/130 (59.2%) / 62/111 (55.9%) | 110/130 (84.6%) | 63/200 (31.5%) |
 | **Final `v5` (`notrail`)** | **`Qwen3.5-2B-OptiQ-4bit`, `data_v2/`, `\nA:`** | **99/130 (76.2%) / 85/111 (76.6%)** | **128/130 (98.5%)** | **97/200 (48.5%)** |
 
-*(Bench-Std = `data/test.jsonl` first 200 rows: `130` SQLite-executable gold `SELECT`/`WITH` queries, `111` non-vacuous. Bench-Hard = [`data/test_hard.jsonl`](data/test_hard.jsonl): `200` strictly SQLite-verified, non-vacuous complex queries.)*
+> [!IMPORTANT]
+> Across controlled single-variable ablations, fixing a single BPE trailing-space mismatch, curating SQLite-verified zero-leakage multi-complexity data, and scaling from `0.8B` to `2B` yielded **+20.7pp** non-vacuous Bench-Std execution accuracy (`55.9%` → `76.6%`), **+17.0pp** Bench-Hard execution accuracy (`31.5%` → `48.5%`), and **100% elimination of non-SQL format failures** (`0/200` `WRONG`, `98.5%` SQLite-valid queries).
+
+*(Bench-Std = first 200 rows of [`data/test.jsonl`](data/test.jsonl): `130` SQLite-executable gold `SELECT`/`WITH` queries, `111` non-vacuous. Bench-Hard = [`data/test_hard.jsonl`](data/test_hard.jsonl): `200` strictly SQLite-verified, non-vacuous complex queries.)*
 
 ---
 
-## Key Engineering Findings
+## Architecture
+
+```mermaid
+flowchart LR
+    A["gretelai/synthetic_text_to_sql"] --> B["prepare_data_v2.py (SQLite filter + 0-leakage split)"]
+    B --> C["MLX LoRA Ablations (0.8B / 2B, r=4/8/16, mask, cosine LR)"]
+    C --> D["evaluate.py (--no-trailing-space BPE fix)"]
+    D --> E["eval_sqlite.py (in-memory SQLite, non-vacuous check)"]
+    C --> F["mlx_lm fuse (4-bit latency vs accuracy parity)"]
+```
+
+---
+
+## Key Findings
 
 1. **Upstream reproducibility fixes**
-   - Fixed stale HuggingFace model IDs (`-4bit-OptiQ` → `-OptiQ-4bit`) and a stray leading quote on `MODEL=` in [`scripts/train.sh`](scripts/train.sh).
+   - Fixed stale HuggingFace repo IDs (`-4bit-OptiQ` → `-OptiQ-4bit`) and a stray leading quote on `MODEL=` in [`scripts/train.sh`](scripts/train.sh).
    - `mlx_lm==0.30.7`'s `CompletionsDataset.process` crashes (`UndefinedError: dict object has no element 0`) because it passes `messages[0]` instead of `[messages[0]]` to `apply_chat_template`. [`scripts/train_masked.py`](scripts/train_masked.py) patches `CompletionsDataset.process` in memory for raw non-chat prompt masking without touching `.venv/`.
 
 2. **Real SQLite execution evaluation vs. character exact match**
-   - [`scripts/eval_sqlite.py`](scripts/eval_sqlite.py) executes both gold and predicted SQL inside an in-memory SQLite database (`0.5s` timeout, MySQL DDL modifier sanitization, multiset comparison unless `ORDER BY` is present).
-   - On `v0`, legacy exact string match on the 130 gold-executable queries was `48/130 (36.9%)`, whereas SQLite execution match was `77/130 (59.2%)` — exposing **+22.3pp exact-match false negatives** (valid aliases, `JOIN` vs `INNER JOIN`, column ordering). Conversely, `eval_sqlite.py` also exposes syntax/schema failures among queries scored `"SQL"` by prefix check, as well as `19/130 (14.6%)` vacuous gold results (`[]` or `[(None,)]`) in `data/test.jsonl`.
+   - [`scripts/eval_sqlite.py`](scripts/eval_sqlite.py) runs gold and predicted SQL inside an in-memory SQLite database (`0.5s` timeout, MySQL DDL modifier sanitization, multiset comparison unless `ORDER BY` is present).
+   - On `v0`, legacy exact string match on the 130 gold-executable queries was `48/130 (36.9%)`, whereas SQLite execution match was `77/130 (59.2%)` — exposing **+22.3pp exact-match false negatives** (valid aliases, `JOIN` vs `INNER JOIN`, column ordering) alongside `19/130 (14.6%)` vacuous gold results (`[]` or `[(None,)]`) in [`data/test.jsonl`](data/test.jsonl).
 
 3. **BPE trailing-space tokenization bug (`"\nA: "` vs `"\nA:"`)**
-   - Qwen3.5's BPE tokenizer merges leading spaces into SQL keywords while keeping standalone space token `220` before bare digits:
+   - Qwen3.5's BPE tokenizer merges leading spaces into SQL keywords while emitting standalone space token `220` before bare digits:
      - `'Q: test?\nA: SELECT COUNT(*)'` → `[..., (32, 'A'), (25, ':'), (18519, ' SELECT'), ...]`
      - `'Q: test?\nA: 1'` → `[..., (32, 'A'), (25, ':'), (220, ' '), (16, '1')]`
      - `'Q: test?\nA: '` → `[..., (32, 'A'), (25, ':'), (220, ' ')]`
-   - Ending inference prompts with `"\nA: "` forced token `220` (`' '`), steering the model toward bare numbers (`1`, `400`, `1200`). Adding `--no-trailing-space` (`"\nA:"`) to [`scripts/evaluate.py`](scripts/evaluate.py) dropped `pred_not_select` to **`0/200`** across all 7 models (`100.0%` SQL rate).
-   - Re-scoring all earlier ablations prevented false conclusions: `v3_r16` (`44.6% → 72.3%`) and `v4` (`40.8% → 72.3%`) only appeared to regress under `"\nA: "` because token `220` amplified their non-SQL leaks.
+   - Ending prompts with `"\nA: "` forced token `220` (`' '`), steering generation into bare numbers (`1`, `400`, `1200`). Adding `--no-trailing-space` (`"\nA:"`) in [`scripts/evaluate.py`](scripts/evaluate.py) dropped `pred_not_select` to **`0/200`** across all 7 models (`100.0%` SQL rate), revealing that `v3_r16` (`44.6% → 72.3%`) and `v4` (`40.8% → 72.3%`) only appeared broken under `"\nA: "`.
 
 4. **Zero-leakage SQLite-verified multi-complexity curation (`data_v2/` + `Bench-Hard`)**
    - [`scripts/prepare_data_v2.py`](scripts/prepare_data_v2.py) curates `5,000` train / `500` valid rows across 6 complexities (`basic SQL` 1500/150, `single join` 1000/100, `aggregation` 1000/100, `subqueries` 600/60, `multiple_joins` 500/50, `window functions` 400/40) and a frozen 200-row non-vacuous [`data/test_hard.jsonl`](data/test_hard.jsonl), verifying `<=512` tokens (`max=444/466/413`, `0` training truncations) and zero normalized `(sql_context, sql_prompt)` or `sql` leakage across all splits.
-   - Under `--no-trailing-space`, `v2` (`0.8B`) gains **+12.5pp** over `v0` on Bench-Hard (`31.5% → 44.0%`) and **+4.5pp** non-vacuous on Bench-Std (`67.6% → 72.1%`). Scaling to `2B` (`v5`) lifts Bench-Hard to **48.5%** (`+17.0pp` over `v0`), though `window functions` remain an open bottleneck at `10.0%–16.7%`.
+   - Under `--no-trailing-space`, `v2` (`0.8B`) gains **+12.5pp** over `v0` on Bench-Hard (`31.5% → 44.0%`) and **+4.5pp** non-vacuous on Bench-Std (`67.6% → 72.1%`). Scaling to `2B` (`v5`) lifts Bench-Hard to **48.5%** (`+17.0pp` over `v0`).
 
 5. **4-bit LoRA fusing re-quantization trade-off**
-   - Running `mlx_lm fuse` with default `dequantize=False` dequantizes 4-bit base weights, adds `scale * (lora_b.T @ lora_a.T)`, and re-quantizes back to 4-bit (`nn.QuantizedLinear.from_linear`).
-   - The resulting `1.4G` standalone model (`models/qwen3.5-2b-text2sql-fused`) runs **25.5% faster** (`0.64s/ex` vs `0.86s/ex` with runtime adapter), at a cost of **-6.2pp all / -4.5pp non-vacuous** Bench-Std accuracy (`76.2%/76.6% → 70.0%/72.1%`; `123/200` byte-identical generated queries).
+   - Default `mlx_lm fuse` (`dequantize=False`) dequantizes 4-bit weights, adds `scale * (lora_b.T @ lora_a.T)`, and re-quantizes back to 4-bit (`nn.QuantizedLinear.from_linear`).
+
+> [!NOTE]
+> The resulting `1.4G` standalone fused model (`models/qwen3.5-2b-text2sql-fused`) runs **25.5% faster** (`0.64s/ex` vs `0.86s/ex` with runtime adapter), at a **-6.2pp all / -4.5pp non-vacuous** Bench-Std accuracy drop (`76.2%/76.6% → 70.0%/72.1%`; `123/200` byte-identical generated queries).
+
+### Real Example from Saved Evaluation Outputs (`data/test.jsonl` row `0`)
+
+```sql
+-- Prompt (schema + sample rows + question)
+CREATE TABLE sustainable_urbanism (id INT, city VARCHAR(50), project_type VARCHAR(50));
+INSERT INTO sustainable_urbanism (id, city, project_type) VALUES (1, 'Oakland', 'Affordable Housing'), (2, 'Seattle', 'Green Spaces');
+Q: How many sustainable urbanism projects are in Oakland?
+
+-- Gold SQL:
+SELECT COUNT(*) FROM sustainable_urbanism WHERE city = 'Oakland';
+
+-- Baseline / v0 (\nA: ) / v2 (\nA: )  [WRONG: BPE space token 220 triggers bare answer]
+1
+
+-- v2 (--no-trailing-space \nA:)       [SQLite PASS on 2-row sample DB, but leaks extra filter]
+SELECT COUNT(*) FROM sustainable_urbanism WHERE city = 'Oakland' AND project_type = 'Affordable Housing';
+
+-- v5 2B (--no-trailing-space \nA:)    [EXACT match]
+SELECT COUNT(*) FROM sustainable_urbanism WHERE city = 'Oakland';
+```
 
 ---
 
-## Controlled Experiment Tables
+## Experiment Tables
 
 All training runs used `iters=600`, `batch_size=2`, `num_layers=16`, `max_seq_length=512`, `--grad-checkpoint`, `seed=0`, `lora_parameters.scale=20.0` (`dropout=0.0`). In `mlx_lm`, `scale` multiplies `(x @ A) @ B` directly without dividing by `rank`.
 
-### 1. Bench-Std (`data/test.jsonl`: 130 Gold-Exec / 111 Non-Vacuous)
+### Main Controlled Ablations (Bench-Std, Fixed `\nA:` Prompt)
 
-| Run | Model | Data | Key Variable | Trainable Params | Peak RAM | Default `\nA: ` Exec (All / Non-Vac / Runs / `pns` / Lat) | Fixed `\nA:` (`--no-trailing-space`) Exec (All / Non-Vac / Runs / `pns` / Lat) |
-|---|---|---|---|---:|---:|---|---|
-| `Baseline` | 0.8B | — | Untouched base | — | — | 0/130 (0.0%) / 0/111 (0.0%) / 0.0% / 130 / 1.79s | — |
-| `v0` | 0.8B | `data/` | Unmasked `r=8`, `lr=1e-5` | 3.608M (0.479%) | 12.056 GB | 77/130 (59.2%) / 62/111 (55.9%) / 84.6% / 10 / 0.42s | 90/130 (69.2%) / 75/111 (67.6%) / 94.6% / 0 / 0.45s |
-| `v1` | 0.8B | `data_masked/` | `--mask-prompt` | 3.608M (0.479%) | 12.056 GB | 68/130 (52.3%) / 53/111 (47.7%) / 76.2% / 20 / 0.41s | 87/130 (66.9%) / 72/111 (64.9%) / 91.5% / 0 / 0.45s |
-| `v2` | 0.8B | `data_v2/` | Curated data (`r=8`, `1e-5`) | 3.608M (0.479%) | 10.628 GB | 69/130 (53.1%) / 55/111 (49.5%) / 70.8% / 27 / 0.53s | 94/130 (72.3%) / 80/111 (72.1%) / 93.8% / 0 / 0.43s |
-| `v3_r4` | 0.8B | `data_v2/` | Rank [`r=4`](configs/v3_r4.yaml) | 1.804M (0.240%) | 10.633 GB | 62/130 (47.7%) / 48/111 (43.2%) / 64.6% / 35 / 0.40s | 92/130 (70.8%) / 77/111 (69.4%) / 91.5% / 0 / 0.45s |
-| `v3_r16` | 0.8B | `data_v2/` | Rank [`r=16`](configs/v3_r16.yaml) | 7.215M (0.959%) | 10.718 GB | 58/130 (44.6%) / 45/111 (40.5%) / 64.6% / 36 / 0.43s | 94/130 (72.3%) / 81/111 (73.0%) / 91.5% / 0 / 0.49s |
-| `v4` | 0.8B | `data_v2/` | [`5e-5→5e-6` cosine](configs/v4_lr5e5_cosine.yaml) | 3.608M (0.479%) | 10.662 GB | 53/130 (40.8%) / 42/111 (37.8%) / 55.4% / 47 / 0.42s | 94/130 (72.3%) / 80/111 (72.1%) / 91.5% / 0 / 0.44s |
-| **`v5`** | **2B** | `data_v2/` | **Model scale `2B` (`r=8`, `1e-5`)** | **5.606M (0.298%)** | **11.666 GB** | **84/130 (64.6%) / 70/111 (63.1%) / 84.6% / 18 / 0.80s** | **99/130 (76.2%) / 85/111 (76.6%) / 98.5% / 0 / 0.86s** |
-| `v5-fused` | 2B | `data_v2/` | 4-bit quantized fused (`1.4G`) | — | — | — | 91/130 (70.0%) / 80/111 (72.1%) / 96.9% / 0 / **0.64s** |
+| Run | Model | Data | Key Variable | Trainable Params | Peak RAM | Exec All (130) | Exec Non-Vac (111) | SQLite Runs | Format Fails | Latency |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `Baseline`* | 0.8B | — | Untouched base (`\nA: `) | — | — | 0/130 (0.0%) | 0/111 (0.0%) | 0/130 (0.0%) | 130 | 1.79s |
+| `v0` | 0.8B | `data/` | Unmasked `r=8`, `lr=1e-5` | 3.608M (0.479%) | 12.056 GB | 90/130 (69.2%) | 75/111 (67.6%) | 123/130 (94.6%) | 0 | 0.45s |
+| `v1` | 0.8B | `data_masked/` | `--mask-prompt` | 3.608M (0.479%) | 12.056 GB | 87/130 (66.9%) | 72/111 (64.9%) | 119/130 (91.5%) | 0 | 0.45s |
+| `v2` | 0.8B | `data_v2/` | Curated data (`r=8`, `1e-5`) | 3.608M (0.479%) | 10.628 GB | 94/130 (72.3%) | 80/111 (72.1%) | 122/130 (93.8%) | 0 | 0.43s |
+| `v3_r4` | 0.8B | `data_v2/` | Rank [`r=4`](configs/v3_r4.yaml) | 1.804M (0.240%) | 10.633 GB | 92/130 (70.8%) | 77/111 (69.4%) | 119/130 (91.5%) | 0 | 0.45s |
+| `v3_r16` | 0.8B | `data_v2/` | Rank [`r=16`](configs/v3_r16.yaml) | 7.215M (0.959%) | 10.718 GB | 94/130 (72.3%) | 81/111 (73.0%) | 119/130 (91.5%) | 0 | 0.49s |
+| `v4` | 0.8B | `data_v2/` | [`5e-5→5e-6` cosine](configs/v4_lr5e5_cosine.yaml) | 3.608M (0.479%) | 10.662 GB | 94/130 (72.3%) | 80/111 (72.1%) | 119/130 (91.5%) | 0 | 0.44s |
+| **`v5`** | **2B** | `data_v2/` | **Model scale `2B` (`r=8`, `1e-5`)** | **5.606M (0.298%)** | **11.666 GB** | **99/130 (76.2%)** | **85/111 (76.6%)** | **128/130 (98.5%)** | **0** | 0.86s |
+| `v5-fused` | 2B | `data_v2/` | 4-bit quantized fused (`1.4G`) | — | — | 91/130 (70.0%) | 80/111 (72.1%) | 126/130 (96.9%) | 0 | **0.64s** |
 
-*(Column `pns` = `pred_not_select`, predictions failing to start with `SELECT`/`WITH` on the 130 gold-executable queries.)*
+*\*Untouched `Baseline` was evaluated only with the default `\nA: ` prompt. Format Fails = `pred_not_select` on the 130 gold-executable queries.*
 
-### 2. Bench-Hard (`data/test_hard.jsonl`: 200 Non-Vacuous Complex Queries)
+### BPE Trailing-Space Impact (`\nA: ` vs `\nA:`)
 
-| Complexity | `n` | `v0` (`\nA: ` / `\nA:`) | `v2` (`\nA: ` / `\nA:`) | **`v5` 2B (`\nA: ` / `\nA:`)** |
+<details>
+<summary>Expand full before/after Bench-Std re-scoring table across v0 through v5</summary>
+
+| Run | Default `\nA: ` Exec All | Fixed `\nA:` Exec All | Δ Exec All | Default `\nA: ` Non-Vac | Fixed `\nA:` Non-Vac | Δ Non-Vac | Default Runs / Lat | Fixed Runs / Lat | `pns` (`\nA: ` → `\nA:`) |
+|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| `v0` | 77/130 (59.2%) | 90/130 (69.2%) | +10.0pp | 62/111 (55.9%) | 75/111 (67.6%) | +11.7pp | 110/130 (84.6%) / 0.42s | 123/130 (94.6%) / 0.45s | 10 → **0** |
+| `v1` | 68/130 (52.3%) | 87/130 (66.9%) | +14.6pp | 53/111 (47.7%) | 72/111 (64.9%) | +17.2pp | 99/130 (76.2%) / 0.41s | 119/130 (91.5%) / 0.45s | 20 → **0** |
+| `v2` | 69/130 (53.1%) | 94/130 (72.3%) | +19.2pp | 55/111 (49.5%) | 80/111 (72.1%) | +22.6pp | 92/130 (70.8%) / 0.53s | 122/130 (93.8%) / 0.43s | 27 → **0** |
+| `v3_r4` | 62/130 (47.7%) | 92/130 (70.8%) | +23.1pp | 48/111 (43.2%) | 77/111 (69.4%) | +26.2pp | 84/130 (64.6%) / 0.40s | 119/130 (91.5%) / 0.45s | 35 → **0** |
+| `v3_r16` | 58/130 (44.6%) | 94/130 (72.3%) | +27.7pp | 45/111 (40.5%) | 81/111 (73.0%) | +32.5pp | 84/130 (64.6%) / 0.43s | 119/130 (91.5%) / 0.49s | 36 → **0** |
+| `v4` | 53/130 (40.8%) | 94/130 (72.3%) | +31.5pp | 42/111 (37.8%) | 80/111 (72.1%) | +34.3pp | 72/130 (55.4%) / 0.42s | 119/130 (91.5%) / 0.44s | 47 → **0** |
+| `v5` | 84/130 (64.6%) | **99/130 (76.2%)** | +11.6pp | 70/111 (63.1%) | **85/111 (76.6%)** | +13.5pp | 110/130 (84.6%) / 0.80s | **128/130 (98.5%)** / 0.86s | 18 → **0** |
+
+</details>
+
+### Bench-Hard Per-Complexity Breakdown (`data/test_hard.jsonl`, `--no-trailing-space`)
+
+| Complexity | `n` | `v0` (`0.8B`) | `v2` (`0.8B`) | **`v5` (`2B`)** | Δ `v5` vs `v0` |
+|---|---:|---:|---:|---:|---:|
+| `aggregation` | 60 | 26/60 (43.3%) | 34/60 (56.7%) | **39/60 (65.0%)** | +21.7pp |
+| `subqueries` | 60 | 23/60 (38.3%) | 28/60 (46.7%) | **31/60 (51.7%)** | +13.4pp |
+| `multiple_joins` | 50 | 11/50 (22.0%) | 21/50 (42.0%) | **24/50 (48.0%)** | +26.0pp |
+| `window functions` | 30 | 3/30 (10.0%) | **5/30 (16.7%)** | 3/30 (10.0%) | 0.0pp |
+| **TOTAL** | **200** | **63/200 (31.5%)** | **88/200 (44.0%)** | **97/200 (48.5%)** | **+17.0pp** |
+
+*(Default `\nA: ` Bench-Hard totals — `v0`: `63/200 (31.5%)`; `v2`: `79/200 (39.5%)`; `v5`: `91/200 (45.5%)`.)*
+
+<details>
+<summary>Expand default "\nA: " Bench-Hard per-complexity breakdown</summary>
+
+| Complexity | `n` | `v0` (`0.8B`, `\nA: `) | `v2` (`0.8B`, `\nA: `) | `v5` (`2B`, `\nA: `) |
 |---|---:|---:|---:|---:|
-| `aggregation` | 60 | 25/60 (41.7%) / 26/60 (43.3%) | 35/60 (58.3%) / 34/60 (56.7%) | 38/60 (63.3%) / **39/60 (65.0%)** |
-| `subqueries` | 60 | 21/60 (35.0%) / 23/60 (38.3%) | 19/60 (31.7%) / 28/60 (46.7%) | 26/60 (43.3%) / **31/60 (51.7%)** |
-| `multiple_joins` | 50 | 13/50 (26.0%) / 11/50 (22.0%) | 20/50 (40.0%) / 21/50 (42.0%) | 23/50 (46.0%) / **24/50 (48.0%)** |
-| `window functions` | 30 | 4/30 (13.3%) / 3/30 (10.0%) | **5/30 (16.7%) / 5/30 (16.7%)** | 4/30 (13.3%) / 3/30 (10.0%) |
-| **TOTAL** | **200** | **63/200 (31.5%) / 63/200 (31.5%)** | **79/200 (39.5%) / 88/200 (44.0%)** | **91/200 (45.5%) / 97/200 (48.5%)** |
+| `aggregation` | 60 | 25/60 (41.7%) | 35/60 (58.3%) | 38/60 (63.3%) |
+| `subqueries` | 60 | 21/60 (35.0%) | 19/60 (31.7%) | 26/60 (43.3%) |
+| `multiple_joins` | 50 | 13/50 (26.0%) | 20/50 (40.0%) | 23/50 (46.0%) |
+| `window functions` | 30 | 4/30 (13.3%) | 5/30 (16.7%) | 4/30 (13.3%) |
+| **TOTAL** | **200** | **63/200 (31.5%)** | **79/200 (39.5%)** | **91/200 (45.5%)** |
+
+</details>
 
 ---
 
-## Reproduce in 5 Commands
+## Reproduce
 
 ```bash
 # 1. Install locked environment (Apple Silicon Mac, Python >=3.10, uv)
@@ -102,15 +187,33 @@ uv run python scripts/evaluate.py --model mlx-community/Qwen3.5-2B-OptiQ-4bit \
 
 # 5. Score execution accuracy against in-memory SQLite (and optionally fuse standalone 4-bit model)
 uv run python scripts/eval_sqlite.py --test-data data/test.jsonl results/outputs_finetuned.jsonl
-# Optional standalone fuse:
+# Optional standalone 4-bit fuse:
 # uv run python -m mlx_lm fuse --model mlx-community/Qwen3.5-2B-OptiQ-4bit --adapter-path adapters-v5-2b --save-path models/qwen3.5-2b-text2sql-fused
 ```
 
 ---
 
-## Limitations & Next Steps
+## Repo Map
 
-- **Single-DB execution false positives:** Many synthetic schemas include only 1–3 sample `INSERT` rows, allowing under-constrained predictions (e.g., omitted `WHERE` clauses) to pass SQLite result equality. Multi-DB test-suite fuzzing (running queries over multiple generated database states) is the natural next step for stricter eval.
-- **`window functions` bottleneck:** Even `v5` (2B) reaches only `10.0%–16.7%` on `window functions` (vs `65.0%` on `aggregation`), often dropping `RANK() OVER (...)` in favor of `ORDER BY ... DESC`. Targeted upsampling of window-function examples or scaling to a 7B/8B base model should address this.
-- **Serving vs. fusing trade-off:** Re-quantized 4-bit fusing speeds up inference by 25.5% (`0.64s/ex`) in a `1.4G` directory at a `-4.5pp` non-vacuous accuracy cost; benchmarking `mlx_lm fuse --dequantize` (fp16 merged weights) vs. serving quantized base + `adapters-v5-2b` would resolve whether fp16 fusing recovers full adapter parity.
-- **Dataset dialect & label noise:** `37/200` gold queries in `data/test.jsonl` use non-SQLite functions/dialects (e.g., `DATE_SUB`, `ILIKE`), `27/200` are non-`SELECT` DDL/DML, and raw `data/train.jsonl` contains occasional synthetic label bugs (such as `MIN(id)` with hardcoded IDs where `COUNT(*)` was intended).
+- [`configs/`](configs/) — Single-variable YAML ablation overrides ([`v3_r4.yaml`](configs/v3_r4.yaml), [`v3_r16.yaml`](configs/v3_r16.yaml), [`v4_lr5e5_cosine.yaml`](configs/v4_lr5e5_cosine.yaml))
+- `data/`
+  - [`train.jsonl`](data/train.jsonl) / [`valid.jsonl`](data/valid.jsonl) / [`test.jsonl`](data/test.jsonl) — Original upstream splits (`5,000` / `500` / `1,000` rows)
+  - [`test_hard.jsonl`](data/test_hard.jsonl) — Frozen SQLite-verified Bench-Hard (`200` non-vacuous rows)
+- `results/`
+  - Training logs: [`train_v0.log`](results/train_v0.log), [`train_v1.log`](results/train_v1.log), [`train_v2.log`](results/train_v2.log), [`train_v3_r4.log`](results/train_v3_r4.log), [`train_v3_r16.log`](results/train_v3_r16.log), [`train_v4.log`](results/train_v4.log), [`train_v5_2b.log`](results/train_v5_2b.log)
+- `scripts/`
+  - [`prepare_data.py`](scripts/prepare_data.py) — Upstream dataset generator
+  - [`prepare_data_v2.py`](scripts/prepare_data_v2.py) — SQLite-verified, zero-leakage `data_v2/` & Bench-Hard builder
+  - [`train.sh`](scripts/train.sh) — Baseline training shell wrapper
+  - [`train_masked.py`](scripts/train_masked.py) — In-memory `CompletionsDataset` patch for raw prompt masking
+  - [`evaluate.py`](scripts/evaluate.py) — Generation runner (`--test-data`, `--no-trailing-space`)
+  - [`eval_sqlite.py`](scripts/eval_sqlite.py) — In-memory SQLite execution evaluator
+
+---
+
+## Limitations
+
+- **Single-DB execution false positives:** Many synthetic schemas include only 1–3 sample `INSERT` rows, allowing under-constrained predictions (e.g., omitted or over-specific `WHERE` clauses) to pass SQLite result equality. Multi-DB test-suite fuzzing is needed for stricter semantic verification.
+- **`window functions` bottleneck:** Even `v5` (`2B`) achieves only `10.0%–16.7%` on `window functions` (vs `65.0%` on `aggregation`), often omitting `RANK() OVER (...)` in favor of `ORDER BY ... DESC`. Targeted upsampling or scaling to a `7B`/`8B` base model should help close this gap.
+- **Serving vs. fusing trade-off:** Re-quantized 4-bit fusing lowers inference latency by `25.5%` (`0.64s/ex`) inside a `1.4G` standalone artifact at a `-4.5pp` non-vacuous accuracy cost; benchmarking `mlx_lm fuse --dequantize` (fp16 merged weights) vs. serving quantized base + `adapters-v5-2b` would test whether fp16 fusing recovers full adapter parity.
+- **Dataset dialect & label noise:** `37/200` gold queries in `data/test.jsonl` use non-SQLite syntax (e.g., `DATE_SUB`, `ILIKE`), `27/200` are non-`SELECT` DDL/DML, and raw `data/train.jsonl` contains occasional synthetic label bugs (such as `MIN(id)` with hardcoded IDs where `COUNT(*)` was intended).
