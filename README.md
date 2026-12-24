@@ -42,7 +42,7 @@ Local LoRA fine-tuning and evaluation for **Text-to-SQL** on Apple Silicon (`Mac
 
 ### Live Guarded Inference Demo (`MODEL_BACKEND=mlx`)
 
-![Live Guarded Text-to-SQL Demo](assets/demo.gif)
+https://github.com/user-attachments/assets/d7f805d7-3562-4c0a-8660-2f892dc4df17
 
 ---
 
