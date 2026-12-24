@@ -27,5 +27,8 @@ results/*.json
 results/*.jsonl
 results/*.csv
 
+# Local HD video exports (keep GIF + screenshot in git)
+assets/*.mp4
+
 # OS
 .DS_Store
